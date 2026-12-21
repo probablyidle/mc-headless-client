@@ -1,0 +1,24 @@
+{
+  "name": "mc-headless-client",
+  "version": "0.3.0-rc.1",
+  "private": true,
+  "description": "Lightweight headless Minecraft Bedrock client",
+  "dependencies": {
+    "bedrock-protocol": "3.62.0",
+    "minecraft-data": "3.120.0",
+    "prismarine-auth": "3.1.1",
+    "prismarine-nbt": "2.8.0",
+    "protodef": "1.19.0"
+  },
+  "overrides": {
+    "prismarine-xbox-services": "https://codeload.github.com/PrismarineJS/prismarine-xbox-services/tar.gz/052a9676f514c5470a723651b1dbb1adcf238944",
+    "cmake-js": "9.0.0",
+    "@azure/msal-node": {
+      "uuid": "11.1.1"
+    }
+  },
+  "scripts": {
+    "test": "node --check client.js && node client.js --self-test"
+  },
+  "license": "MIT"
+}

@@ -1,0 +1,25 @@
+# Dependencies and build output
+node_modules/
+__pycache__/
+*.py[cod]
+dist/
+build/
+*.zip
+*.rar
+
+# Local settings, login data and logs
+.env
+.env.*
+!.env.example
+*.dpapi
+*.pem
+*.key
+*.log
+auth-v1/
+auth/
+cache/
+profiles/
+skin.json
+settings.json
+
+MC Headless Client.exe
