@@ -195,9 +195,20 @@ function safeError(err) {
   return 'Connection failed. Check network, Microsoft/Xbox account permissions and server availability.'
 }
 
+// Hub selector: the GUI can use the actual server-supplied middle hotbar item,
+// then choose a server-provided simple form button or chest slot.
 // Inventory packets are parsed independently because the 2259 item descriptor
 // changed and some implementations use different stack-ID discriminators.
+// Preserve the exact item bytes from the server for ordinary selector use.
 const wireItem = Symbol('server item descriptor')
+function vu(value) {
+  let n = BigInt(value)
+  if (n < 0n) throw new Error('Invalid unsigned integer')
+  const out = []
+  do { const b = Number(n & 127n); n >>= 7n; out.push(b | (n ? 128 : 0)) } while (n)
+  return Buffer.from(out)
+}
+function zi(value) { const n = BigInt(value); return vu((n << 1n) ^ (n >> 63n)) }
 function wireReader(buffer) {
   let offset = 0
   const take = n => {
@@ -290,6 +301,53 @@ function installInventoryReader(parser) {
     return decode(buffer)
   }
 }
+function rawSelectorPayload(slot, item, position, runtime) {
+  const bytes = item[wireItem]
+  if (!Buffer.isBuffer(bytes) || !bytes.length) throw new Error('Unverified item descriptor')
+  // Geyser's custom MobEquipment reader uses the older tagged IDs.
+  // Its regular v2168+ codec helper uses direct IDs in transactions.
+  let equipmentItem = bytes, transactionItem = bytes
+  if (item.has_stack_id) {
+    const reader = wireReader(bytes)
+    reader.take(4)
+    reader.uint()
+    if (!reader.bool()) throw new Error('Inconsistent item descriptor')
+    const offset = reader.offset
+    if (item.stack_id_variant === undefined) {
+      equipmentItem = Buffer.concat([bytes.subarray(0, offset), vu(0), bytes.subarray(offset)])
+    } else {
+      reader.uint()
+      transactionItem = Buffer.concat([bytes.subarray(0, offset), bytes.subarray(reader.offset)])
+    }
+  }
+  const xyz = Buffer.alloc(12)
+  for (const [i, axis] of ['x','y','z'].entries()) {
+    if (!Number.isFinite(position[axis])) throw new Error('Invalid player position')
+    xyz.writeFloatLE(position[axis], i * 4)
+  }
+  const equipment = Buffer.concat([vu(31), vu(runtime), equipmentItem, Buffer.from([slot, slot, 0])])
+  const use = Buffer.concat([
+    vu(30), zi(0), Buffer.from([0]), vu(2), vu(0), zi(1), Buffer.from([1]),
+    zi(0), zi(0), zi(0), Buffer.from([0]), zi(slot), Buffer.from([0]),
+    transactionItem, xyz, Buffer.alloc(12), vu(0), Buffer.from([1, 0])
+  ])
+  return [equipment, use]
+}
+
+function useItemPayload(slot, item, position, runtime) {
+  item = { ...item, ...(item.has_stack_id ? { stack_id_variant: 0 } : {}) }
+  const zero = { x: 0, y: 0, z: 0 }
+  return [
+    ['mob_equipment', { runtime_entity_id: runtime, item, slot, selected_slot: slot, window_id: 'inventory' }],
+    ['inventory_transaction', { transaction: {
+      legacy: { legacy_request_id: 0 }, transaction_type: 'item_use', actions: [],
+      transaction_data: { action_type: 'click_air', trigger_type: 'player_input',
+        block_position: zero, face: 0, hotbar_slot: slot, hand: 'main_hand',
+        held_item: item, player_pos: position, click_pos: zero, block_runtime_id: 0,
+        client_prediction: 'success', client_cooldown_state: 'off' }
+    } }]
+  ]
+}
 // Geyser's custom MobEquipment reader retains the v975 tagged descriptor.
 // Ordinary v2168+ transactions use the installed direct-ID schema.
 // Protocol 2259 also keeps the legacy array's presence boolean.
@@ -313,7 +371,182 @@ function correctedCodec(version, tagged = true) {
   return { serializer: new Serializer(proto, 'mcpe_packet'), deserializer: new FullPacketParser(proto, 'mcpe_packet') }
 }
 
-let client, spawned = false, stopping = false, timeout
+function encodeItemUse(serializer, params) {
+  const bytes = serializer.createPacketBuffer({ name: 'inventory_transaction', params })
+  // Verify the no-legacy-request discriminator and its presence boolean.
+  const prefix = Buffer.from([30, 0, 0, 2, 0])
+  if (!bytes.subarray(0, prefix.length).equals(prefix)) throw new Error('Unexpected inventory transaction encoding')
+  return bytes
+}
+
+function takePayload(id, index, item, slotType) {
+  return { requests: [{ request_id: id, custom_names: [], cause: 'chat_public',
+    actions: [{ type_id: 'take', legacy_type_id: 0, count: Math.min(64, item.count),
+      source: { slot_type: slotType, slot: index, stack_id: item.stack_id },
+      destination: { slot_type: { container_id: 'cursor' }, slot: 0, stack_id: 0 } }]
+  }] }
+}
+function formPayload(id, index) {
+  return { form_id: id, has_response_data: index !== null,
+    ...(index === null ? { has_cancel_reason: true, cancel_reason: 'closed' }
+      : { data: JSON.stringify(index), has_cancel_reason: false }) }
+}
+function redSmpChoice(choices) {
+  const glyphs = { 'ʀ':'r', 'ᴇ':'e', 'ᴅ':'d', 'ѕ':'s', 'ꜱ':'s', 'ᴍ':'m', 'ᴘ':'p' }
+  const matches = choices.filter(row => clean(row.label).normalize('NFKC').toLowerCase()
+    .replace(/[ʀᴇᴅѕꜱᴍᴘ]/g, glyph => glyphs[glyph])
+    .replace(/\s+/g, '') === 'redsmp')
+  return matches.length === 1 ? matches[0] : undefined
+}
+
+function setupSelector(c, version, { enabled = false, schedule = setTimeout, active = () => spawned && !stopping } = {}) {
+  let inventory = [], runtime, position, window = null, menu = null, pendingUntil = 0, requestId = -1, cursor = null
+  let started = false, selectionTimer = false
+  const names = new Map()
+  const data = require('minecraft-data')('bedrock_' + version)
+  const isInventory = id => id === 'inventory' || id === 0 || id === 'hotbar' || id === 122
+  const isUI = id => id === 'ui' || id === 124
+  const name = item => {
+    const custom = item?.customName || item?.extra?.nbt?.nbt?.value?.display?.value?.Name?.value
+    return clean(typeof custom === 'string' ? custom : names.get(item?.network_id) || data.items?.[item?.network_id]?.name || 'Item ' + item?.network_id)
+  }
+  const clear = () => {
+    menu = null; pendingUntil = 0
+  }
+  const publishChest = () => {
+    if (!window?.items || Date.now() > pendingUntil || window.type !== 'container') return
+    const rows = window.items.flatMap((item, i) => item && item.network_id && item.count
+      ? [{ index: i, label: name(item) }] : [])
+    menu = { type: 'chest', id: window.id, choices: rows }
+    tryChoose()
+  }
+  c.on('item_registry', p => {
+    for (const item of (p.itemstates || []).slice(0, 16384)) {
+      if (names.size >= 16384) break
+      names.set(item.runtime_id, clean(item.name))
+    }
+  })
+  c.on('start_game', p => {
+    runtime = p.runtime_entity_id
+    position = p.player_position
+    inventory = []; window = null; cursor = null
+    clear()
+  })
+  c.on('move_player', p => {
+    if (String(p.runtime_id) === String(runtime)) position = p.position
+  })
+  c.on('change_dimension', p => { position = p.position; window = null; cursor = null; clear() })
+  c.on('respawn', p => { if (String(p.runtime_entity_id) === String(runtime)) position = p.position })
+  c.on('inventory_content', p => {
+    if (isInventory(p.window_id)) inventory = (p.input || []).slice(0, 512)
+    else if (isUI(p.window_id)) cursor = (p.input || [])[0]
+    else if (window && p.window_id === window.id) {
+      window.items = (p.input || []).slice(0, 512)
+      window.container = p.container
+      publishChest()
+    }
+  })
+  c.on('inventory_slot', p => {
+    if (!Number.isInteger(p.slot) || p.slot < 0 || p.slot >= 512) return
+    if (isInventory(p.window_id)) inventory[p.slot] = p.item
+    else if (isUI(p.window_id) && p.slot === 0) cursor = p.item
+    else if (window && p.window_id === window.id && window.items) {
+      window.items[p.slot] = p.item
+      publishChest()
+    }
+  })
+  c.on('container_open', p => {
+    if (Date.now() <= pendingUntil) {
+      window = { id: p.window_id, type: p.window_type, items: null }
+      emit('log', { text: 'Server opened an inventory menu.' })
+      if (p.window_type !== 'container') emit('log', { text: 'Menu type not yet supported: ' + clean(p.window_type) })
+    }
+  })
+  c.on('container_close', p => {
+    if (window && p.window_id === window.id) { window = null; clear() }
+  })
+  c.on('modal_form_request', p => {
+    if (Date.now() > pendingUntil) return
+    try {
+      if (typeof p.data !== 'string' || p.data.length > 128 * 1024) throw new Error('Form exceeds size limit')
+      const form = JSON.parse(p.data)
+      if (form.type !== 'form' || !Array.isArray(form.buttons)) {
+        emit('log', { text: 'Unsupported server form type.' }); return
+      }
+      menu = { type: 'form', id: p.form_id, choices: form.buttons.slice(0, 60).map((b, index) => ({ index, label: clean(b.text) })) }
+      tryChoose()
+    } catch { emit('log', { text: 'Server form could not be read.' }) }
+  })
+  c.on('item_stack_response', p => {
+    for (const result of p.responses || []) {
+      if (result.request_id === requestId + 2 && result.status !== 'ok') emit('log', { text: 'Server rejected the menu click.' })
+    }
+  })
+  function readyItem() {
+    const item = inventory[4]
+    if (!item?.network_id || !item.count || !item[wireItem] || !position || runtime == null) return
+    const registryName = names.get(item.network_id) || data.items?.[item.network_id]?.name || ''
+    if (/nether_star/i.test(registryName) || /selector|server|nether star/i.test(name(item))) return item
+  }
+  function use(item) {
+    pendingUntil = Date.now() + 25000
+    window = null; menu = null
+    const [equipment, encodedUse] = rawSelectorPayload(4, item, position, runtime)
+    c.sendBuffer(equipment)
+    emit('log', { text: 'Opening server selector...' })
+    schedule(() => {
+      if (!active() || !pendingUntil || Date.now() > pendingUntil) return
+      c.sendBuffer(encodedUse)
+    }, 1500)
+    schedule(() => {
+      if (pendingUntil && Date.now() >= pendingUntil) {
+        clear(); emit('log', { text: 'Could not find a unique RedSMP option; no menu item selected.' })
+      }
+    }, 25500)
+  }
+  function tryChoose() {
+    if (!enabled || !active() || !pendingUntil || selectionTimer || !redSmpChoice(menu?.choices || [])) return
+    selectionTimer = true
+    schedule(() => {
+      selectionTimer = false
+      if (!active() || !pendingUntil || Date.now() > pendingUntil || !menu) return
+      const row = redSmpChoice(menu.choices)
+      if (!row) return
+      if (menu.type === 'form') {
+        c.queue('modal_form_response', formPayload(menu.id, row.index))
+      } else {
+        const item = window?.items?.[row.index]
+        if (!item?.count || !item.has_stack_id || !Number.isInteger(item.stack_id) || !item[wireItem]) {
+          emit('log', { text: 'RedSMP slot could not be verified; not clicking.' }); clear(); return
+        }
+        if (cursor?.network_id && cursor?.count) {
+          emit('log', { text: 'RedSMP selection cancelled: cursor already holds an item.' }); clear(); return
+        }
+        c.queue('item_stack_request', takePayload(requestId, row.index, item, { container_id: 'container' }))
+        requestId -= 2
+      }
+      emit('log', { text: 'Selected ' + row.label })
+      clear()
+    }, 350)
+  }
+  return {
+    beginAuto() {
+      if (!enabled || started) return
+      started = true
+      const deadline = Date.now() + 15000
+      function check() {
+        if (!active()) return
+        const item = readyItem()
+        if (item) return use(item)
+        if (Date.now() < deadline) schedule(check, 300)
+        else emit('log', { text: 'Hub selector not found. RedSMP was not selected.' })
+      }
+      schedule(check, 2000)
+    }
+  }
+}
+
+let client, selector, spawned = false, stopping = false, timeout
 function finish(reason, error = false) {
   if (stopping) return
   stopping = true
@@ -349,6 +582,7 @@ async function start(host, port) {
     })
     installInventoryReader(client.deserializer)
     packetDiagnostic(client.deserializer, info.version)
+    selector = setupSelector(client, info.version, { enabled: host.toLowerCase() === 'play.craftedsurvival.net' })
     // Library assigns its native close callback after authentication. Observe
     // the transport event itself without replacing the library's own handler.
     client.connection?.raknet?.on('disconnect', info => {
@@ -377,6 +611,7 @@ async function start(host, port) {
       spawned = true
       connectedAt = Date.now()
       emit('state', { status: 'Connected', player: clean(client.profile?.name || client.username) })
+      selector.beginAuto()
     })
     client.on('text', packet => {
       if (['tip', 'popup', 'jukebox_popup'].includes(packet.type)) return
@@ -429,28 +664,81 @@ async function selfTest() {
   const bedrock = require('bedrock-protocol')
   assert.equal(typeof bedrock.createClient, 'function')
   const codec = correctedCodec('1.26.70')
+  const transactionCodec = correctedCodec('1.26.70', false)
   const serializer = codec.serializer
   for (const input of ['/list', 'hello']) {
     const [name, params] = payload(input, { name: 'Test', xuid: '0' })
     assert.ok(serializer.createPacketBuffer({ name, params }).length > 0)
   }
-  // Verify both stack-ID wire formats without sending item actions.
-  const sampleItem = { network_id: 1, count: 1, metadata: 0, has_stack_id: true,
-    stack_id_variant: 0, stack_id: 1, block_runtime_id: 0,
-    extra: { has_nbt: 'false', can_place_on: [], can_destroy: [] } }
-  const equipmentBytes = serializer.createPacketBuffer({ name: 'mob_equipment',
-    params: { runtime_entity_id: 1n, item: sampleItem, slot: 4, selected_slot: 4, window_id: 'inventory' } })
+  const sampleItem = { network_id: 1, count: 1, metadata: 0, has_stack_id: true, stack_id: 1,
+    block_runtime_id: 0, extra: { has_nbt: 'false', can_place_on: [], can_destroy: [] } }
+  for (const [name, params] of useItemPayload(4, sampleItem, { x: 1, y: 2, z: 3 }, 1n)) {
+    assert.ok(serializer.createPacketBuffer({ name, params }).length > 0)
+    if (name === 'inventory_transaction') {
+      assert.deepEqual([...encodeItemUse(serializer, params).subarray(0, 6)], [30, 0, 0, 2, 0, 2])
+    }
+  }
+  assert.ok(serializer.createPacketBuffer({ name: 'item_stack_request', params: takePayload(-1, 4, sampleItem, { container_id: 'container' }) }).length > 0)
+  assert.ok(serializer.createPacketBuffer({ name: 'modal_form_response', params: formPayload(1, 0) }).length > 0)
+  const equipment = useItemPayload(4, sampleItem, { x: 1, y: 2, z: 3 }, 1n)[0]
+  const equipmentBytes = serializer.createPacketBuffer({ name: equipment[0], params: equipment[1] })
+  // header 31, runtime 1, item ID 1 le16, count 1 le16, damage 0,
+  // hasNetId true, discriminator 0, stack ID 1 zigzag (2).
+  assert.deepEqual([...equipmentBytes.subarray(0, 10)], [31, 1, 1, 0, 1, 0, 0, 1, 0, 2])
   const descriptor = equipmentBytes.subarray(2, -3)
   const empty = Buffer.from([0,0,0,0,0,0,0,0])
-  const tagged = Buffer.concat([Buffer.from([49,0,1]), descriptor, Buffer.from([0,0]), empty])
-  const verified = inventoryWire(tagged, true).data.params.input[0]
+  const inv = Buffer.concat([Buffer.from([49,0,1]), descriptor, Buffer.from([0,0]), empty])
+  const verified = inventoryWire(inv, true).data.params.input[0]
   assert.equal(verified.stack_id, 1)
   assert.deepEqual(verified[wireItem], descriptor)
+  const [rawEquip, rawUse] = rawSelectorPayload(4, verified, { x: 1, y: 2, z: 3 }, 1n)
+  assert.deepEqual(rawEquip, equipmentBytes)
+  // Direct clientbound IDs must become tagged serverbound IDs.
   const directDescriptor = Buffer.concat([descriptor.subarray(0, 6), descriptor.subarray(7)])
-  const direct = Buffer.concat([Buffer.from([49,0,1]), directDescriptor, Buffer.from([0,0]), empty])
-  const directItem = inventoryWire(direct, false).data.params.input[0]
+  const directInv = Buffer.concat([Buffer.from([49,0,1]), directDescriptor, Buffer.from([0,0]), empty])
+  const directItem = inventoryWire(directInv, false).data.params.input[0]
   assert.equal(directItem.stack_id, 1)
   assert.equal(directItem.stack_id_variant, undefined)
+  const [directEquip, directUse] = rawSelectorPayload(4, directItem, { x: 1, y: 2, z: 3 }, 1n)
+  assert.deepEqual(directEquip, rawEquip)
+  assert.deepEqual(directUse, rawUse)
+  assert.deepEqual(rawUse, encodeItemUse(transactionCodec.serializer, useItemPayload(4, sampleItem, {x:1,y:2,z:3}, 1n)[1][1]))
+  const transaction = transactionCodec.deserializer.parsePacketBuffer(rawUse).data.params.transaction
+  assert.equal(transaction.transaction_data.held_item.stack_id, 1)
+  assert.equal(transaction.transaction_data.hotbar_slot, 4)
+  assert.equal(transaction.transaction_data.action_type, 'click_air')
+  assert.equal(redSmpChoice([{index: 1,label:'ʀᴇᴅ ѕᴍᴘ'}]).index, 1)
+  assert.equal(redSmpChoice([{index: 1,label:'RedSMP shop'}]), undefined)
+  assert.equal(redSmpChoice([{index: 1,label:'RedSMP'}, {index: 2,label:'RED SMP'}]), undefined)
+  // Exercise the automatic selector end-to-end without connecting a real account.
+  const fake = new (require('node:events').EventEmitter)()
+  const timers = [], sent = [], queued = []
+  fake.sendBuffer = buffer => sent.push(buffer)
+  fake.queue = (name, params) => queued.push([name, params])
+  const automatic = setupSelector(fake, '1.26.70', { enabled: true,
+    schedule: (fn, delay) => timers.push({fn, delay}), active: () => true })
+  fake.emit('start_game', {runtime_entity_id: 1n, player_position: {x:1,y:2,z:3}})
+  const hotbar = []
+  hotbar[4] = {...directItem, customName:'Server selector'}
+  fake.emit('inventory_content', {window_id:'inventory', input:hotbar})
+  automatic.beginAuto(); automatic.beginAuto()
+  assert.equal(timers.filter(t => t.delay === 2000).length, 1)
+  timers.find(t => t.delay === 2000).fn()
+  assert.equal(sent.length, 1)
+  timers.find(t => t.delay === 1500).fn()
+  assert.equal(sent.length, 2)
+  fake.emit('container_open', {window_id:1, window_type:'container'})
+  fake.emit('inventory_content', {window_id:1, input:[{...directItem,customName:'Unrelated'}]})
+  assert.equal(timers.filter(t => t.delay === 350).length, 0)
+  fake.emit('inventory_content', {window_id:1, input:[{...directItem,customName:'ʀᴇᴅ ѕᴍᴘ'}]})
+  timers.find(t => t.delay === 350).fn()
+  assert.equal(queued.length, 1)
+  assert.equal(queued[0][0], 'item_stack_request')
+  fake.emit('inventory_content', {window_id:1, input:[{...directItem,customName:'ʀᴇᴅ ѕᴍᴘ'}]})
+  assert.equal(queued.length, 1)
+  const decoded = codec.deserializer.parsePacketBuffer(equipmentBytes).data.params.item
+  assert.equal(decoded.stack_id, 1)
+  assert.equal(decoded.stack_id_variant, 0)
   const decoder = codec.deserializer
   packetDiagnostic(decoder, '1.26.70')
   try {
@@ -460,7 +748,7 @@ async function selfTest() {
     assert.equal(failedPackets.get(err)?.name, 'add_entity')
   }
   assert.throws(() => payload('bad\nmessage'))
-  assert.equal(validHost('example.com'), true)
+  assert.equal(validHost('play.craftedsurvival.net'), true)
   assert.equal(validHost('https://example.com'), false)
   assert.equal(packetSizeAllowed(Buffer.alloc(MAX_PACKET)), true)
   assert.equal(packetSizeAllowed(Buffer.alloc(MAX_PACKET + 1)), false)
@@ -485,7 +773,7 @@ if (process.argv[2] === '--sign-in') {
 } else if (process.argv[2] === '--self-test') {
   selfTest().catch(err => { emit('test', { text: 'Self-test failed: ' + diagnostic(err) }); process.exitCode = 1 })
 } else if (process.argv[2] === '--probe') {
-  probe(process.argv[3] || '', Number(process.argv[4] || 19132))
+  probe(process.argv[3] || 'play.craftedsurvival.net', Number(process.argv[4] || 19132))
     .then(info => { emit('test', { text: 'Server reachable', ...info }); process.exit(0) })
     .catch(error => { emit('test', { text: safeError(error) }); process.exit(1) })
 } else if (process.argv[2] === '--clear-cache') {

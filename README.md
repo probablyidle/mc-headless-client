@@ -24,6 +24,8 @@ Launch the client again to open another window. Select a separate account in eac
 
 Java acknowledges resource-pack requests without downloading or rendering packs. Pack-specific translations may be unavailable; use only where permitted by the server. There are no gameplay macros or automatic reconnect loops.
 
+This custom branch automatically selects RedSMP on Crafted Survival's hostname. Other servers behave normally.
+
 ## Tests
 
 The installer runs dependency audits and offline self-tests. To repeat protocol tests after installation:

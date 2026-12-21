@@ -96,6 +96,7 @@ const mc = require('minecraft-protocol')
 const mineflayer = require('mineflayer')
 const nbt = require('prismarine-nbt')
 const version = '26.1'
+const host = 'play.craftedsurvival.net'
 let bot, spawned = false, ending = false, started = false
 const log = text => emit('log', {text: clean(text)})
 function plain(value) {
@@ -120,6 +121,44 @@ function plain(value) {
     return base+plain(value.extra)
   }
   return clean(value)
+}
+function normalized(value) {
+  const small = 'ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡxʏᴢ'
+  return Array.from(plain(value), c => {
+    const i = small.indexOf(c)
+    return i < 0 ? (c === 'ѕ' ? 's' : c.toLowerCase()) : 'abcdefghijklmnopqrstuvwxyz'[i]
+  }).join('').replace(/[^a-z0-9]/g, '')
+}
+function selector(b, schedule=setTimeout) {
+  let opened = false, clicked = false, selectorWindow = null, windowStates = new Map()
+  let ready = false, stopped = false, tries = 0
+  function discover() {
+    if (stopped || opened || !ready) return
+    const item = b.inventory?.slots[40]
+    if (item?.name === 'nether_star') {
+      opened = true
+      b.setQuickBarSlot(4)
+      log('Opening server selector...')
+      schedule(() => { if (!stopped && b.inventory?.slots[40]?.name === 'nether_star') b.activateItem() }, 800)
+    } else if (++tries < 15) schedule(discover, 1000)
+    else log('No hub selector found; staying on the current server.')
+  }
+  function select(w) {
+    if (stopped || clicked || !opened || b.currentWindow !== w) return
+    const candidates = w.slots.slice(0, w.inventoryStart).map((item,slot)=>({item,slot})).filter(({item})=>item && normalized(item.customName)==='redsmp')
+    if (candidates.length !== 1 || w.selectedItem || !windowStates.has(w.id)) return
+    clicked = true
+    // Server-authoritative click: send real window/state/slot; no speculative
+    // component hashes or cursor contents. The server can resynchronize inventory.
+    const slot = candidates[0].slot
+    b._client.write('window_click', {windowId:w.id,stateId:windowStates.get(w.id),slot,mouseButton:0,mode:0,changedSlots:[],cursorItem:null})
+    log('Selected RedSMP; waiting for transfer.')
+  }
+  b._client.on('window_items', p => { windowStates.set(p.windowId,p.stateId); if (selectorWindow) schedule(()=>select(selectorWindow),350) })
+  b._client.on('set_slot', p => { if(p.windowId>=0) windowStates.set(p.windowId,p.stateId); if(selectorWindow) schedule(()=>select(selectorWindow),350) })
+  b.on('windowOpen', w => { if (!opened || clicked || stopped) return; selectorWindow=w; log('Server opened an inventory menu.'); schedule(()=>select(w),600) })
+  b.on('spawn', () => { if(!ready){ready=true;schedule(discover, 1800)} })
+  b.on('end',()=>{stopped=true})
 }
 function finish(reason) {
   if (ending) return
@@ -208,6 +247,7 @@ async function start(address) {
   bot.on('kicked',reason=>log('Server: '+(plain(reason)||'Connection rejected (empty reason).')))
   bot.on('error',err=>{log('Connection error'+(err?.code && /^[A-Z0-9_]+$/.test(err.code)?': '+err.code:'.'));finish('Connection failed.')})
   bot.on('end',()=>finish('Connection closed.'))
+  if(parsed.hostname === host) selector(bot)
 }
 async function selfTest(){
   await require('../account-auth').selfTest()
@@ -224,13 +264,17 @@ async function selfTest(){
  assert.equal(replies.length,2)
  const registry=require('prismarine-registry')(version)
  assert.equal(registry.version.version,775)
+ assert.ok(registry.itemsByName.nether_star)
+ const serializers=mc.createSerializer({state:'play',isServer:false,version})
+ assert.ok(serializers.createPacketBuffer({name:'window_click',params:{windowId:1,stateId:2,slot:13,mouseButton:0,mode:0,changedSlots:[],cursorItem:null}}).length)
+ assert.equal(normalized('ʀᴇᴅ ѕᴍᴘ'),'redsmp')
  assert.equal(plain({translate:'disconnect.required_pack'}),'disconnect.required_pack')
  assert.equal(plain({translate:'x',fallback:'Hello %s',with:[{text:'world'}]}),'Hello world')
  assert.deepEqual(chooseSrv([{name:'invalid!',port:25565,priority:0},{name:'proxy.example.com.',port:25505,priority:0,weight:1},{name:'other.example.com',port:25565,priority:5,weight:1}]),{name:'proxy.example.com',port:25505})
  assert.equal(chooseSrv([]),null)
- assert.deepEqual(parseAddress('example.com:25505'),{hostname:'example.com',port:25505})
+ assert.deepEqual(parseAddress('play.craftedsurvival.net:25505'),{hostname:host,port:25505})
  assert.equal(parseAddress('a:99999'),null)
- assert.deepEqual(await resolveRoute('example.com',25505),{name:'example.com',port:25505,source:'entered address'})
+ assert.deepEqual(await resolveRoute(host,25505),{name:host,port:25505,source:'entered address'})
  const cache=encryptedCache({username:'mc-headless-test-'+randomUUID(),cacheName:'test'})
  try { await cache.setCached({a:1}); await cache.setCachedPartial({b:2}); assert.deepEqual(await cache.getCached(),{a:1,b:2}) } finally { await cache.reset() }
  emit('test',{text:'Java protocol serialization and cache tests passed.'})
