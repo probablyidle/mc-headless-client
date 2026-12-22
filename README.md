@@ -2,7 +2,7 @@
 
 An unofficial, lightweight Windows client for Minecraft Java and Bedrock. Connect to a server, read chat and send messages or commands without rendering the game.
 
-Requires Windows 10/11, [Node.js 24 or newer](https://nodejs.org/) and [Python 3 with Tkinter](https://www.python.org/). A Microsoft account with access to the selected edition is required.
+Requires Windows 10/11, [Node.js 24 or newer](https://nodejs.org/) and [Python 3.11+ with Tkinter](https://www.python.org/). A Microsoft account with access to the selected edition is required.
 
 ## Setup
 
@@ -11,7 +11,7 @@ Requires Windows 10/11, [Node.js 24 or newer](https://nodejs.org/) and [Python 3
 3. Pick an edition. Click Add account and complete Microsoft sign-in if no account is saved.
 4. Select an account, enter a server address and connect.
 
-Bedrock uses port 19132 by default. For Java, leave the port blank to use DNS SRV. The last server address and port are saved separately for each edition, and the last-used edition is restored on startup.
+Bedrock uses port 19132 by default. For Java, leave the port blank to use DNS SRV. For the Crafted Survival hostname only, if normal SRV resolution fails, the custom build can query Google DNS for its public SRV record and use the known Java endpoint. The last server address and port are saved separately for each edition, and the last-used edition is restored on startup.
 
 ## Accounts
 
@@ -32,6 +32,7 @@ The installer runs dependency audits and offline self-tests. To repeat protocol 
 
 ```cmd
 node client.js --self-test
+node --test java/route.test.js
 cd java
 node client.js --self-test
 ```

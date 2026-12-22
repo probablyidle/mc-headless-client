@@ -14,7 +14,11 @@ set "PYTHON="
 for %%I in (node.exe) do set "NODE=%%~$PATH:I"
 for /f "delims=" %%I in ('python -I -c "import sys; print(sys.executable)"') do set "PYTHON=%%I"
 if not defined NODE (echo Install Node.js 24 first.& goto :failed)
-if not defined PYTHON (echo Install Python with Tkinter first.& goto :failed)
+if not defined PYTHON (echo Install Python 3.11 or newer with Tkinter first.& goto :failed)
+"%NODE%" -e "if (Number(process.versions.node.split('.')[0]) < 24) process.exit(1)"
+if errorlevel 1 (echo Node.js 24 or newer is required.& goto :failed)
+"%PYTHON%" -I -c "import sys; raise SystemExit(sys.version_info < (3, 11))"
+if errorlevel 1 (echo Python 3.11 or newer is required.& goto :failed)
 for %%I in ("%NODE%") do set "NPMCLI=%%~dpInode_modules\npm\bin\npm-cli.js"
 if not exist "%NPMCLI%" (echo Node.js npm installation missing.& goto :failed)
 set "BEDROCK_LITE_PYTHON=%PYTHON%"
@@ -44,6 +48,10 @@ if exist "node_modules\.mc-headless-ready" del "node_modules\.mc-headless-ready"
 if errorlevel 1 (echo Installation failed.& popd& exit /b 1)
 "%NODE%" "%NPMCLI%" audit --omit=dev
 if errorlevel 1 (echo Security audit needs review before signing in.& popd& exit /b 1)
+if /i "%MC_HEADLESS_EDITION%"=="java" (
+  "%NODE%" --test route.test.js
+  if errorlevel 1 (echo Java routing tests failed.& popd& exit /b 1)
+)
 "%NODE%" client.js --self-test
 if errorlevel 1 (echo Protocol self-test failed.& popd& exit /b 1)
 echo ready> "node_modules\.mc-headless-ready"
