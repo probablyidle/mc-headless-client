@@ -2,7 +2,7 @@
 
 An unofficial, lightweight Windows client for Minecraft Java and Bedrock. Connect to a server, read chat and send messages or commands without rendering the game.
 
-Requires Windows 10/11, [Node.js 24 or newer](https://nodejs.org/) and [Python 3 with Tkinter](https://www.python.org/). A Microsoft account with access to the selected edition is required.
+Requires Windows 10/11, [Node.js 24 or newer](https://nodejs.org/) and [Python 3.11+ with Tkinter](https://www.python.org/). A Microsoft account with access to the selected edition is required.
 
 ## Setup
 
@@ -30,6 +30,7 @@ The installer runs dependency audits and offline self-tests. To repeat protocol 
 
 ```cmd
 node client.js --self-test
+node --test java/route.test.js
 cd java
 node client.js --self-test
 ```

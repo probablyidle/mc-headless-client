@@ -1,6 +1,6 @@
 {
   "name": "mc-headless-client",
-  "version": "0.3.0-rc.1",
+  "version": "0.3.1",
   "private": true,
   "description": "Lightweight headless Minecraft Bedrock client",
   "dependencies": {
